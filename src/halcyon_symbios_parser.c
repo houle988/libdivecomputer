@@ -74,12 +74,15 @@
 #define NGASMIXES 10
 #define NTANKS    10
 
+#define DILUENT_ID 5 /* 8 gas slots: ids 0-4 are open circuit gases, 5-7 diluents. */
+
 #define TRANSMITTER_ID (1u << 16)
 
 typedef struct halcyon_symbios_gasmix_t {
 	unsigned int id;
 	unsigned int oxygen;
 	unsigned int helium;
+	dc_usage_t usage;
 } halcyon_symbios_gasmix_t;
 
 typedef struct halcyon_symbios_tank_t {
@@ -154,8 +157,10 @@ halcyon_symbios_parser_create (dc_parser_t **out, dc_context_t *context, const u
 	parser->ngasmixes = 0;
 	parser->ntanks = 0;
 	for (unsigned int i = 0; i < NGASMIXES; ++i) {
+		parser->gasmix[i].id = 0;
 		parser->gasmix[i].oxygen = 0;
 		parser->gasmix[i].helium = 0;
+		parser->gasmix[i].usage = DC_USAGE_NONE;
 	}
 	for (unsigned int i = 0; i < NTANKS; ++i) {
 		parser->tank[i].id = 0;
@@ -265,7 +270,7 @@ halcyon_symbios_parser_get_field (dc_parser_t *abstract, dc_field_type_t type, u
 			gasmix->helium = parser->gasmix[flags].helium / 100.0;
 			gasmix->oxygen = parser->gasmix[flags].oxygen / 100.0;
 			gasmix->nitrogen = 1.0 - gasmix->oxygen - gasmix->helium;
-			gasmix->usage = DC_USAGE_NONE;
+			gasmix->usage = parser->gasmix[flags].usage;
 			break;
 		case DC_FIELD_TANK_COUNT:
 			*((unsigned int *) value) = parser->ntanks;
@@ -293,6 +298,18 @@ halcyon_symbios_parser_get_field (dc_parser_t *abstract, dc_field_type_t type, u
 	}
 
 	return DC_STATUS_SUCCESS;
+}
+
+static unsigned int
+halcyon_symbios_find_gasmix (const halcyon_symbios_gasmix_t gasmix[], unsigned int ngasmixes, unsigned int id)
+{
+	unsigned int i = 0;
+	while (i < ngasmixes) {
+		if (gasmix[i].id == id)
+			break;
+		i++;
+	}
+	return i;
 }
 
 static dc_status_t
@@ -339,6 +356,9 @@ halcyon_symbios_parser_samples_foreach (dc_parser_t *abstract, dc_sample_callbac
 	unsigned int ngasmixes = 0;
 	unsigned int ntanks = 0;
 	halcyon_symbios_gasmix_t gasmix[NGASMIXES] = {0};
+	unsigned int nconfig = 0;
+	halcyon_symbios_gasmix_t config[NGASMIXES] = {0};
+	unsigned int config_enabled[NGASMIXES] = {0};
 	halcyon_symbios_tank_t tank[NTANKS] = {0};
 	unsigned int gasmix_id_previous = UNDEFINED;
 	unsigned int gasmix_idx = DC_GASMIX_UNKNOWN;
@@ -445,6 +465,7 @@ halcyon_symbios_parser_samples_foreach (dc_parser_t *abstract, dc_sample_callbac
 				gasmix[ngasmixes].id = id;
 				gasmix[ngasmixes].oxygen = o2;
 				gasmix[ngasmixes].helium = he;
+				gasmix[ngasmixes].usage = DC_USAGE_NONE;
 				ngasmixes++;
 			}
 			sample.gasmix = idx;
@@ -470,15 +491,22 @@ halcyon_symbios_parser_samples_foreach (dc_parser_t *abstract, dc_sample_callbac
 			dc_usage_t usage = DC_USAGE_NONE;
 
 			if (have_gasmix && gasmix_id_previous != gas_id) {
-				unsigned int idx = 0;
-				while (idx < ngasmixes) {
-					if (gas_id == gasmix[idx].id)
-						break;
-					idx++;
-				}
+				unsigned int idx = halcyon_symbios_find_gasmix (gasmix, ngasmixes, gas_id);
 				if (idx >= ngasmixes) {
-					ERROR (abstract->context, "Invalid gas mix id (%u).", gas_id);
-					return DC_STATUS_DATAFORMAT;
+					// A gas mix not reported (disabled, or a diluent on
+					// a non-CCR dive) is in use when a transmitter
+					// reports it: report it from now on.
+					unsigned int cfg = halcyon_symbios_find_gasmix (config, nconfig, gas_id);
+					if (cfg >= nconfig) {
+						ERROR (abstract->context, "Invalid gas mix id (%u).", gas_id);
+						return DC_STATUS_DATAFORMAT;
+					}
+					if (ngasmixes >= NGASMIXES) {
+						ERROR (abstract->context, "Maximum number of gas mixes reached.");
+						return DC_STATUS_NOMEMORY;
+					}
+					gasmix[ngasmixes] = config[cfg];
+					ngasmixes++;
 				}
 				sample.gasmix = idx;
 				if (callback) callback(DC_SAMPLE_GASMIX, &sample, userdata);
@@ -633,31 +661,54 @@ halcyon_symbios_parser_samples_foreach (dc_parser_t *abstract, dc_sample_callbac
 			unsigned int id = data[offset + 2];
 			unsigned int o2 = data[offset + 3];
 			unsigned int he = data[offset + 4];
+			unsigned int enabled = data[offset + 5];
 			if (o2 != 0 || he != 0) {
-				unsigned int idx = 0;
-				while (idx < ngasmixes) {
-					if (id == gasmix[idx].id)
-						break;
-					idx++;
-				}
-				if (idx >= ngasmixes) {
-					if (ngasmixes >= NGASMIXES) {
+				// Every configured gas mix, enabled or not, is kept in
+				// the configuration. The enabled open circuit gas mixes
+				// are reported here, the enabled diluents at the end,
+				// once the dive mode is known.
+				unsigned int cfg = halcyon_symbios_find_gasmix (config, nconfig, id);
+				if (cfg >= nconfig) {
+					if (nconfig >= NGASMIXES) {
 						ERROR (abstract->context, "Maximum number of gas mixes reached.");
 						return DC_STATUS_NOMEMORY;
 					}
-					gasmix[ngasmixes].id = id;
-					gasmix[ngasmixes].oxygen = o2;
-					gasmix[ngasmixes].helium = he;
-					ngasmixes++;
+					config[nconfig].id = id;
+					config[nconfig].oxygen = o2;
+					config[nconfig].helium = he;
+					config_enabled[nconfig] = enabled != 0;
+					config[nconfig].usage = id >= DILUENT_ID ? DC_USAGE_DILUENT : DC_USAGE_NONE;
+					nconfig++;
 					have_gasmix = 1;
+
+					if (enabled && id < DILUENT_ID) {
+						if (ngasmixes >= NGASMIXES) {
+							ERROR (abstract->context, "Maximum number of gas mixes reached.");
+							return DC_STATUS_NOMEMORY;
+						}
+						gasmix[ngasmixes] = config[nconfig - 1];
+						ngasmixes++;
+					}
 				} else {
-					if (gasmix[idx].oxygen != o2 ||
-						gasmix[idx].helium != he) {
+					if (config[cfg].oxygen != o2 ||
+						config[cfg].helium != he) {
 						ERROR (abstract->context, "Gas mix %u changed (%u/%u -> %u/%u).",
-							gasmix[idx].id,
-							gasmix[idx].oxygen, gasmix[idx].helium,
+							config[cfg].id,
+							config[cfg].oxygen, config[cfg].helium,
 							o2, he);
 						return DC_STATUS_DATAFORMAT;
+					}
+
+					// A repeated record is the gas mix in use, reported
+					// even if it was not enabled.
+					unsigned int idx = halcyon_symbios_find_gasmix (gasmix, ngasmixes, id);
+					if (idx >= ngasmixes) {
+						if (ngasmixes >= NGASMIXES) {
+							ERROR (abstract->context, "Maximum number of gas mixes reached.");
+							return DC_STATUS_NOMEMORY;
+						}
+						gasmix[ngasmixes] = config[cfg];
+						ngasmixes++;
 					}
 
 					sample.gasmix = idx;
@@ -718,6 +769,32 @@ halcyon_symbios_parser_samples_foreach (dc_parser_t *abstract, dc_sample_callbac
 		}
 
 		offset += length;
+	}
+
+	// The enabled diluents are reported on a CCR dive. Appending them
+	// leaves the gas mix indices already used unchanged.
+	if (divemode == CCR || divemode == CCR_FSP) {
+		for (unsigned int i = 0; i < nconfig; ++i) {
+			if (config[i].id < DILUENT_ID || !config_enabled[i] ||
+				halcyon_symbios_find_gasmix (gasmix, ngasmixes, config[i].id) < ngasmixes)
+				continue;
+			if (ngasmixes >= NGASMIXES) {
+				ERROR (abstract->context, "Maximum number of gas mixes reached.");
+				return DC_STATUS_NOMEMORY;
+			}
+			gasmix[ngasmixes] = config[i];
+			ngasmixes++;
+		}
+	}
+
+	// When no gas mix is reported (none enabled, in use or switched to),
+	// all the configured gas mixes are reported, the slots 5-7 with the
+	// diluent usage.
+	if (ngasmixes == 0) {
+		for (unsigned int i = 0; i < nconfig; ++i) {
+			gasmix[ngasmixes] = config[i];
+			ngasmixes++;
+		}
 	}
 
 	parser->cached = 1;
