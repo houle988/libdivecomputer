@@ -74,6 +74,8 @@
 #define NGASMIXES 10
 #define NTANKS    10
 
+#define ISDILUENT(id) ((id) >= 5)
+
 #define TRANSMITTER_ID (1u << 16)
 
 typedef struct halcyon_symbios_gasmix_t {
@@ -81,6 +83,7 @@ typedef struct halcyon_symbios_gasmix_t {
 	unsigned int oxygen;
 	unsigned int helium;
 	unsigned int enabled;
+	dc_usage_t usage;
 } halcyon_symbios_gasmix_t;
 
 typedef struct halcyon_symbios_tank_t {
@@ -159,6 +162,7 @@ halcyon_symbios_parser_create (dc_parser_t **out, dc_context_t *context, const u
 		parser->gasmix[i].oxygen = 0;
 		parser->gasmix[i].helium = 0;
 		parser->gasmix[i].enabled = 0;
+		parser->gasmix[i].usage = DC_USAGE_NONE;
 	}
 	for (unsigned int i = 0; i < NTANKS; ++i) {
 		parser->tank[i].id = 0;
@@ -268,7 +272,7 @@ halcyon_symbios_parser_get_field (dc_parser_t *abstract, dc_field_type_t type, u
 			gasmix->helium = parser->gasmix[flags].helium / 100.0;
 			gasmix->oxygen = parser->gasmix[flags].oxygen / 100.0;
 			gasmix->nitrogen = 1.0 - gasmix->oxygen - gasmix->helium;
-			gasmix->usage = DC_USAGE_NONE;
+			gasmix->usage = parser->gasmix[flags].usage;
 			break;
 		case DC_FIELD_TANK_COUNT:
 			*((unsigned int *) value) = parser->ntanks;
@@ -461,6 +465,7 @@ halcyon_symbios_parser_samples_foreach (dc_parser_t *abstract, dc_sample_callbac
 				gasmix[ngasmixes].id = id;
 				gasmix[ngasmixes].oxygen = o2;
 				gasmix[ngasmixes].helium = he;
+				gasmix[ngasmixes].usage = DC_USAGE_NONE;
 				ngasmixes++;
 			}
 			sample.gasmix = idx;
@@ -670,6 +675,7 @@ halcyon_symbios_parser_samples_foreach (dc_parser_t *abstract, dc_sample_callbac
 					gasconfig[ngasconfig].oxygen = o2;
 					gasconfig[ngasconfig].helium = he;
 					gasconfig[ngasconfig].enabled = enabled != 0;
+					gasconfig[ngasconfig].usage = ISDILUENT(id) ? DC_USAGE_DILUENT : DC_USAGE_NONE;
 					ngasconfig++;
 
 					if (enabled) {
